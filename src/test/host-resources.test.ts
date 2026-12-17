@@ -4,6 +4,7 @@
  * (the errno → AHP-code mapping, symlink follow semantics, the not-a-file-URI
  * rejection), and the directory allowlist gating the unconfined commands.
  */
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { directoryUri, fileUri, headContentRef } from "../bridge.js";
@@ -434,15 +435,13 @@ describe("directory allowlist (allowedWorkingDirectories)", () => {
   });
 
   it("createSession: a symlink out of a prefix is denied (resolved form is checked)", async () => {
+    const prefix = fileURLToPath(fileUri(PREFIX));
+    const link = fileURLToPath(fileUri(`${PREFIX}/link`));
+    const outside = fileURLToPath(fileUri(OUTSIDE));
     const env: PathPolicyEnv = {
-      resolveExisting: (p) =>
-        Promise.resolve(
-          p === `${PREFIX}/link` || p.startsWith(`${PREFIX}/link/`)
-            ? `${OUTSIDE}${p.slice(`${PREFIX}/link`.length)}`
-            : p,
-        ),
+      resolveExisting: async (p) => resolve(p) === link ? outside : p,
     };
-    const h = makeHarness({ pathPolicy: PathPolicy.restricted([PREFIX], env) });
+    const h = makeHarness({ pathPolicy: PathPolicy.restricted([prefix], env) });
     await ready(h);
     const res = await createSession(h, 1, sessionChannelURI("pol-link"), {
       provider: "gpuz",

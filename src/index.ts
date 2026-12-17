@@ -36,7 +36,7 @@ import {
   stat,
   writeFile as fsWriteFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { createReadStream, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -61,6 +61,7 @@ type SessionInfo = Awaited<ReturnType<SessionDomain["get"]>>;
 type SessionCreateMetadata = NonNullable<Parameters<SessionDomain["create"]>[0]>["metadata"];
 import { isRecord, resolveOptions, type Options } from "./options.js";
 import { normalizeDirPrefix, PathPolicy } from "./path-policy.js";
+import { createResourceWriter } from "./resource-write.js";
 import { createListener, type Listener } from "./transport.js";
 import { Host } from "./host.js";
 import type { SpawnPty } from "./host-types.js";
@@ -332,7 +333,7 @@ async function resolveExistingPrefix(p: string): Promise<string> {
       if (!isEnoent(err)) throw err;
       const parent = dirname(base);
       if (parent === base) return p; // no existing ancestor (malformed) — lexical
-      const name = base.slice(parent.length + 1);
+      const name = basename(base);
       tail = tail === null ? name : join(name, tail);
       base = parent;
     }
@@ -545,6 +546,7 @@ function implementFacade(
   logEvent: ((line: string) => void) | null,
 ): OpencodeFacade {
   const locationDir = ctx.location.directory;
+  const writeResource = createResourceWriter();
 
   // The cross-session client-tool set (client-provided tools).
   // The single `ctx.tool.transform` registration is applied on every
@@ -901,6 +903,7 @@ function implementFacade(
       // occupied by a non-directory throws EEXIST (→ AlreadyExists).
       await mkdir(absPath, { recursive: true });
     },
+    writeResource,
     // ── client-provided tools ───────
     async syncClientTools(tools: readonly FacadeClientTool[]) {
       clientTools = [...tools];
@@ -1006,6 +1009,13 @@ export default Plugin.define({
       console.error(`${TAG} invalid allowedWorkingDirectories (${errorMessage(e)}); not starting the AHP host`);
       return; // R2: the opencode server stays up without AHP
     }
+    let writePathPolicy: PathPolicy | undefined;
+    try {
+      const prefixes = await resolveAllowedDirPrefixes(opts.allowedWriteDirectories);
+      if (prefixes.length > 0) writePathPolicy = PathPolicy.restricted(prefixes, { resolveExisting: resolveExistingPrefix });
+    } catch (e) {
+      console.error(`${TAG} invalid allowedWriteDirectories (${errorMessage(e)}); remote file writing is disabled`);
+    }
 
     // 3. Host + transport. The host's send/close callbacks close over the
     // listener variable, which is assigned immediately after the host is
@@ -1033,6 +1043,7 @@ export default Plugin.define({
         terminals: opts.capabilities.terminals,
         spawnPty: createBunSpawnPty(),
         pathPolicy,
+        writePathPolicy,
         send: (socketId, message) => {
           listener?.sendTo({ id: socketId }, JSON.stringify(message));
         },

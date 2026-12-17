@@ -247,6 +247,8 @@ export interface HostOptions {
    * and the unconfined `resource*` commands; a denial is a flat -32009.
    */
   pathPolicy?: PathPolicy;
+  /** Explicit allowlist for resourceWrite. If absent, remote file writes are disabled. */
+  writePathPolicy?: PathPolicy;
   /** Deliver a JSON-serializable frame to a connection. */
   send: (socketId: number, message: unknown) => void;
   /** Close one connection (a superseded duplicate clientId). */

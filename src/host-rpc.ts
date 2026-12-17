@@ -183,6 +183,9 @@ export class HostRpc extends HostEvents {
       case "resourceRead":
         await this.handleResourceRead(socketId, msg);
         break;
+      case "resourceWrite":
+        await this.handleResourceWrite(socketId, msg);
+        break;
       case "resourceResolve":
         await this.handleResourceResolve(socketId, msg);
         break;

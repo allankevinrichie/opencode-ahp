@@ -44,6 +44,8 @@ export interface Options {
    * the host fails closed (AHP off).
    */
   allowedWorkingDirectories: string[];
+  /** Absolute directory prefixes permitted for resourceWrite. Empty disables file writes. */
+  allowedWriteDirectories: string[];
   /** Native TLS via Bun.serve on the same listener (off-LAN). */
   tls: TlsOptions | null;
   /** Plain-HTTP health endpoint (no auth). */
@@ -71,6 +73,7 @@ export const BUILTIN_OPTIONS: Options = {
   // No restriction by default (an opt-in hardening); a non-absolute entry
   // is a configuration error the plugin entry fails closed on.
   allowedWorkingDirectories: [],
+  allowedWriteDirectories: [],
   tls: null,
   healthPath: "/healthz",
   replayWindow: 1000,
@@ -258,6 +261,11 @@ export function resolveOptions(
     allowedWorkingDirectories:
       pickNullable("allowedWorkingDirectories", validateAllowedDirs, BUILTIN_OPTIONS.allowedWorkingDirectories) ??
       BUILTIN_OPTIONS.allowedWorkingDirectories,
+    allowedWriteDirectories:
+      validateAllowedDirs(Object.hasOwn(ctx, "allowedWriteDirectories")
+        ? ctx["allowedWriteDirectories"]
+        : file["allowedWriteDirectories"]) ??
+      BUILTIN_OPTIONS.allowedWriteDirectories,
     tls: pickNullable("tls", validateTls, BUILTIN_OPTIONS.tls),
     healthPath: pick("healthPath", isUrlPath, BUILTIN_OPTIONS.healthPath),
     replayWindow: pick("replayWindow", isPosInt, BUILTIN_OPTIONS.replayWindow),

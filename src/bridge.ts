@@ -10,6 +10,7 @@
  * builders and summary mappers the host uses to seed session/chat stores.
  */
 import { pathToFileURL } from "node:url";
+import type { ResourceWriteRequest } from "./resource-write.js";
 import { sessionChangesetURI, turnChangesetURI, uncommittedChangesetURI } from "./channels.js";
 import {
   ChangesetOperationScope,
@@ -407,6 +408,12 @@ export interface OpencodeFacade {
    * Node `ErrnoException` on failure.
    */
   mkdirResource(absPath: string): Promise<void>;
+  /** Write bytes under the canonical path policy, atomically replacing or creating the target. */
+  writeResource(
+    absPath: string,
+    request: ResourceWriteRequest,
+    authorizeCanonicalPath: (path: string) => Promise<boolean>,
+  ): Promise<void>;
   // ── client-provided tools ─────────────────────────
   /**
    * Replace the location's registered client tools with `tools` (the

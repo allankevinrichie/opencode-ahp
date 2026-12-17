@@ -43,6 +43,10 @@
   // serving).
   // "allowedWorkingDirectories": ["/tmp", "/home"],
 
+  // Enable Agents Window file creation and saving under these absolute directories.
+  // Omit this option to keep file writes disabled.
+  // "allowedWriteDirectories": ["/home/me/projects/my-project"],
+
   // Native TLS termination via Bun.serve → wss:// (off-LAN transports,
   // D3). Paths to the PEM key and certificate files; with this set the
   // port is TLS-only (health endpoint → `curl -k https://…/healthz`).

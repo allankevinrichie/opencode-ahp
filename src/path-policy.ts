@@ -53,16 +53,16 @@ export class PathPolicy {
    * prefix portion canonicalized, missing tail re-appended) must be a
    * prefix itself or strictly inside one. When the resolved form cannot
    * be determined (the resolver throws — e.g. EACCES on an existing
-   * ancestor) the decision defers: the underlying operation runs and
-   * produces its own errno error.
+   * ancestor) the decision normally defers to the operation. Write checks
+   * pass `failClosed` to deny access when resolution fails.
    */
-  async allows(path: string): Promise<boolean> {
+  async allows(path: string, { failClosed = false } = {}): Promise<boolean> {
     if (this.prefixes.length === 0) return true;
     let resolved: string;
     try {
       resolved = await this.env!.resolveExisting(path);
     } catch {
-      return true;
+      return !failClosed;
     }
     return this.prefixes.some((prefix) => isPathInside(resolved, prefix));
   }

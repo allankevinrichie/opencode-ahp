@@ -27,3 +27,5 @@ export const ERROR_PERMISSION_DENIED = -32009;
  * standard range covers those shapes.)
  */
 export const ERROR_ALREADY_EXISTS = -32010;
+
+export const ERROR_CONFLICT = -32011;

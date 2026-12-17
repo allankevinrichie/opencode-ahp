@@ -141,6 +141,7 @@ with the `opencode.jsonc` value winning. A few of the important ones:
 | `host` | `"127.0.0.1"` | Bind address; a **non-loopback bind requires an explicit `token`** (the listener refuses to start otherwise) |
 | `port` | `8765` | WS listen port |
 | `allowedWorkingDirectories` | `[]` (unrestricted) | Optional directory allowlist: absolute path prefixes that bound which paths a client may name (the `createSession.workingDirectories` target and the unconfined `resource*` commands). Opt-in hardening — the AHP token is a full client credential, so this scopes blast radius rather than sandboxing (design.md §3.3) |
+| `allowedWriteDirectories` | `[]` (file writes disabled) | Absolute directory prefixes where the Agents Window may create and save files. Use the project directories you intend to edit. When `allowedWorkingDirectories` is configured, writes must also fall within that list. |
 
 ## Quick start (this machine)
 

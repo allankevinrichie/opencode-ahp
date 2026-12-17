@@ -2,7 +2,7 @@
  * Free-function helpers for the host section classes — wire normalizers, result mappers, path confinement, AHP-marker parsing, shell exit-code extraction — plus the two tuning constants (AHP metadata key, external-register grace window).
  */
 
-import { resolve as resolvePath } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { ToolResultContentType, SessionActiveClient, StringOrMarkdown, ToolCallResult, ToolResultContent } from "@microsoft/agent-host-protocol";
 import { FacadeClientToolResult, FacadeModelRef, FacadeToolContent } from "./bridge.js";
 import { normalizeToolDefinitions } from "./client-tools.js";
@@ -189,10 +189,6 @@ export function mapToolResultContent(content: readonly { type: string; text?: st
  * targets to the location directory.
  */
 export function isPathInside(child: string, parent: string): boolean {
-  const a = resolvePath(child);
-  const b = resolvePath(parent);
-  // The root contains every absolute path (the `b + "/"` join would
-  // otherwise compare against `"//"`).
-  if (b === "/") return a === "/" || a.startsWith("/");
-  return a === b || a.startsWith(b + "/");
+  const fromParent = relative(parent, child);
+  return !isAbsolute(fromParent) && fromParent !== ".." && !fromParent.startsWith(`..${sep}`);
 }

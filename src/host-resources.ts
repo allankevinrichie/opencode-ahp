@@ -6,7 +6,8 @@
  * NOT location-confined: by default a client may name any path (matching
  * the VS Code reference agent host, which exposes the whole host
  * filesystem). The optional `allowedWorkingDirectories` option scopes
- * them to an allowlist of path prefixes.
+ * them to an allowlist of path prefixes. `resourceWrite` also requires an
+ * explicit write allowlist.
  */
 
 import { HostChangesets } from "./host-changesets.js";
@@ -16,12 +17,14 @@ import { ERROR_INVALID_PARAMS } from "./handshake.js";
 import { isRecord } from "./options.js";
 import {
   ERROR_ALREADY_EXISTS,
+  ERROR_CONFLICT,
   ERROR_INTERNAL,
   ERROR_NOT_FOUND,
   ERROR_PERMISSION_DENIED,
 } from "./host-errors.js";
 import { RpcMessage } from "./host-types.js";
 import { errorMessage } from "./host-util.js";
+import { resourceEtag } from "./resource-write.js";
 
 export class HostResources extends HostChangesets {
   /**
@@ -57,7 +60,7 @@ export class HostResources extends HostChangesets {
         ctime: new Date(info.ctime).toISOString(),
         // Weak etag of size + mtime (the spec's example shape); stable for
         // a given file state, changes when the file changes.
-        etag: `W/"${info.size}-${info.mtime}"`,
+        etag: resourceEtag(info.size, info.mtime),
       },
     });
   }
@@ -102,6 +105,48 @@ export class HostResources extends HostChangesets {
     if (!(await this.resourceAllowed(socketId, msg, absPath))) return;
     try {
       await this.opts.facade.mkdirResource(absPath);
+    } catch (err) {
+      this.sendResourceError(socketId, msg.id, err);
+      return;
+    }
+    this.sendFrame(socketId, { jsonrpc: "2.0", id: msg.id ?? null, result: {} });
+  }
+
+  protected async handleResourceWrite(socketId: number, msg: RpcMessage): Promise<void> {
+    const params = isRecord(msg.params) ? msg.params : {};
+    const absPath = this.resourceUri(socketId, msg, params, "resourceWrite");
+    if (absPath === null) return;
+    const { data, encoding, mode = "truncate", position = 0, createOnly = false, ifMatch } = params;
+    if (
+      typeof data !== "string" ||
+      (encoding !== "utf-8" && encoding !== "base64") ||
+      (mode !== "truncate" && mode !== "append" && mode !== "insert") ||
+      typeof position !== "number" || !Number.isSafeInteger(position) || position < 0 ||
+      typeof createOnly !== "boolean" ||
+      (ifMatch !== undefined && typeof ifMatch !== "string")
+    ) {
+      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, "invalid resourceWrite parameters");
+      return;
+    }
+    const bytes = Buffer.from(data, encoding === "utf-8" ? "utf8" : "base64");
+    if (encoding === "base64") {
+      const encoded = bytes.toString("base64");
+      if (data !== encoded && data !== encoded.replace(/=+$/, "")) {
+        this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, "resourceWrite data is not valid base64");
+        return;
+      }
+    }
+    const { pathPolicy, writePathPolicy } = this.opts;
+    const writeAllowed = async (path: string) =>
+      writePathPolicy !== undefined &&
+      await writePathPolicy.allows(path, { failClosed: true }) &&
+      (pathPolicy === undefined || await pathPolicy.allows(path, { failClosed: true }));
+    if (!(await writeAllowed(absPath))) {
+      this.sendError(socketId, msg.id, ERROR_PERMISSION_DENIED, "path is not permitted for writing");
+      return;
+    }
+    try {
+      await this.opts.facade.writeResource(absPath, { data: bytes, mode, position, createOnly, ifMatch }, writeAllowed);
     } catch (err) {
       this.sendResourceError(socketId, msg.id, err);
       return;
@@ -168,6 +213,12 @@ export class HostResources extends HostChangesets {
         break;
       case "EEXIST":
         this.sendError(socketId, id, ERROR_ALREADY_EXISTS, errorMessage(err));
+        break;
+      case "EINVAL":
+        this.sendError(socketId, id, ERROR_INVALID_PARAMS, errorMessage(err));
+        break;
+      case "ECONFLICT":
+        this.sendError(socketId, id, ERROR_CONFLICT, errorMessage(err));
         break;
       default:
         this.sendError(socketId, id, ERROR_INTERNAL, errorMessage(err));

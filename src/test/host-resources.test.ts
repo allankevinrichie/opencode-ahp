@@ -1,14 +1,16 @@
 /**
  * Host tests — the `resource*` family: `resourceRead` (location- or
- * session-dir confined), `resourceResolve`/`resourceList`/`resourceMkdir`
+ * session-dir confined), `resourceResolve`/`resourceList`/`resourceMkdir`/`resourceWrite`
  * (the errno → AHP-code mapping, symlink follow semantics, the not-a-file-URI
  * rejection), and the directory allowlist gating the unconfined commands.
  */
-import { describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 import { directoryUri, fileUri, headContentRef } from "../bridge.js";
-import { sessionChannelURI } from "../channels.js";
+import { ROOT_CHANNEL, sessionChannelURI } from "../channels.js";
 import { ERROR_INVALID_PARAMS } from "../handshake.js";
 import { ERROR_PERMISSION_DENIED } from "../host.js";
+import { ERROR_ALREADY_EXISTS, ERROR_CONFLICT } from "../host-errors.js";
 import { PathPolicy, type PathPolicyEnv } from "../path-policy.js";
 import {
   Harness,
@@ -95,6 +97,153 @@ describe("resourceRead", () => {
     // still refused.
     const outside = await resourceRead(h, { uri: fileUri("/etc/passwd") }, 362);
     expect(outside.error?.code).toBe(-32009);
+    h.stop();
+  });
+});
+
+describe("resourceWrite", () => {
+  const writeRoot = fileURLToPath(fileUri(DIR));
+  const otherRoot = fileURLToPath(fileUri(OTHER));
+  const FILE = fileURLToPath(fileUri(`${DIR}/notes.txt`));
+  const OUTSIDE_FILE = fileURLToPath(fileUri(`${OTHER}/notes.txt`));
+  const identityEnv: PathPolicyEnv = { resolveExisting: (absolutePath) => Promise.resolve(absolutePath) };
+  const writePathPolicy = PathPolicy.restricted([writeRoot], identityEnv);
+  const vscodeRequest = { channel: ROOT_CHANNEL, uri: fileUri(FILE), data: "", encoding: "utf-8" };
+
+  async function ready(h: Harness): Promise<void> {
+    h.init(1, "c1");
+    await waitInit(h, 1);
+  }
+
+  it("creates an empty file and saves UTF-8 text with the VS Code request shape", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    const create = await rpc(h, "resourceWrite", vscodeRequest, 401);
+    expect(create.error).toBeUndefined();
+    expect(create.result).toEqual({});
+    expect(h.facade.disk.get(FILE)).toBe("");
+
+    const data = "OpenCode ✓ 中文\n";
+    const save = await rpc(h, "resourceWrite", { ...vscodeRequest, data }, 402);
+    expect(save.error).toBeUndefined();
+    expect(save.result).toEqual({});
+    expect(h.facade.disk.get(FILE)).toBe(data);
+    expect(h.facade.resourceWriteCalls).toEqual([
+      { path: FILE, request: { data: Buffer.alloc(0), mode: "truncate", position: 0, createOnly: false } },
+      { path: FILE, request: { data: Buffer.from(data), mode: "truncate", position: 0, createOnly: false } },
+    ]);
+    h.stop();
+  });
+
+  it("decodes binary data and forwards optional write arguments", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    const data = Buffer.from([0, 255, 254, 97]);
+    const res = await rpc(h, "resourceWrite", {
+      ...vscodeRequest,
+      data: data.toString("base64"),
+      encoding: "base64",
+      mode: "insert",
+      position: 2,
+      createOnly: false,
+      ifMatch: 'W/"3-10"',
+    }, 403);
+    expect(res.error).toBeUndefined();
+    expect(h.facade.resourceWriteCalls).toEqual([
+      { path: FILE, request: { data, mode: "insert", position: 2, createOnly: false, ifMatch: 'W/"3-10"' } },
+    ]);
+    h.stop();
+  });
+
+  it("rejects malformed URI, bytes, or write options before delegating", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    const invalid: Record<string, unknown>[] = [
+      { uri: "https://example.com/notes.txt" },
+      { data: 42 },
+      { encoding: "utf16" },
+      { encoding: "base64", data: "%%%?" },
+      { mode: "replace" },
+      { position: -1 },
+      { position: 0.5 },
+      { createOnly: "true" },
+      { ifMatch: 42 },
+    ];
+    for (const [index, params] of invalid.entries()) {
+      const res = await rpc(h, "resourceWrite", { ...vscodeRequest, ...params }, 410 + index);
+      expect(res.error?.code).toBe(ERROR_INVALID_PARAMS);
+    }
+    expect(h.facade.resourceWriteCalls).toHaveLength(0);
+    h.stop();
+  });
+
+  it("rejects writing when no write allowlist is configured or the target is outside it", async () => {
+    const disabled = makeHarness();
+    await ready(disabled);
+    const withoutPolicy = await rpc(disabled, "resourceWrite", vscodeRequest, 420);
+    expect(withoutPolicy.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(disabled.facade.resourceWriteCalls).toHaveLength(0);
+    disabled.stop();
+
+    const restricted = makeHarness({ writePathPolicy });
+    await ready(restricted);
+    const outsidePolicy = await rpc(restricted, "resourceWrite", { ...vscodeRequest, uri: fileUri(OUTSIDE_FILE) }, 421);
+    expect(outsidePolicy.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(restricted.facade.resourceWriteCalls).toHaveLength(0);
+    expect(restricted.facade.disk.has(OUTSIDE_FILE)).toBe(false);
+    restricted.stop();
+  });
+
+  it("applies the general allowlist in addition to the write allowlist", async () => {
+    const h = makeHarness({ writePathPolicy, pathPolicy: PathPolicy.restricted([otherRoot], identityEnv) });
+    await ready(h);
+    const res = await rpc(h, "resourceWrite", vscodeRequest, 422);
+    expect(res.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(h.facade.resourceWriteCalls).toHaveLength(0);
+    h.stop();
+  });
+
+  it("denies the write when directory authorization cannot resolve its path", async () => {
+    const writePolicy = PathPolicy.restricted([writeRoot], {
+      resolveExisting: () => Promise.reject(new Error("cannot resolve target")),
+    });
+    const h = makeHarness({ writePathPolicy: writePolicy });
+    await ready(h);
+    const res = await rpc(h, "resourceWrite", vscodeRequest, 426);
+    expect(res.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(h.facade.resourceWriteCalls).toHaveLength(0);
+    h.stop();
+  });
+
+  it("rejects a canonical destination outside the write allowlist and preserves its content", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.symlinks.set(FILE, OUTSIDE_FILE);
+    h.facade.disk.set(OUTSIDE_FILE, "original");
+
+    const res = await rpc(h, "resourceWrite", { ...vscodeRequest, data: "new" }, 423);
+    expect(res.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(h.facade.resourceWriteCalls).toHaveLength(1);
+    expect(h.facade.disk.get(OUTSIDE_FILE)).toBe("original");
+    h.stop();
+  });
+
+  it("maps duplicate exclusive creation to AlreadyExists and preserves the file", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.disk.set(FILE, "original");
+    const res = await rpc(h, "resourceWrite", { ...vscodeRequest, data: "new", createOnly: true }, 424);
+    expect(res.error?.code).toBe(ERROR_ALREADY_EXISTS);
+    expect(h.facade.disk.get(FILE)).toBe("original");
+    h.stop();
+  });
+
+  it("maps the backend version mismatch to Conflict", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    vi.spyOn(h.facade, "writeResource").mockRejectedValue(Object.assign(new Error("file version mismatch"), { code: "ECONFLICT" }));
+    const res = await rpc(h, "resourceWrite", { ...vscodeRequest, ifMatch: 'W/"3-10"' }, 425);
+    expect(res.error?.code).toBe(ERROR_CONFLICT);
     h.stop();
   });
 });

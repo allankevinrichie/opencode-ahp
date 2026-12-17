@@ -34,6 +34,7 @@ import { ROOT_CHANNEL, sessionChannelURI } from "../channels.js";
 import { Host } from "../host.js";
 import { PathPolicy } from "../path-policy.js";
 import { type SpawnPty, type SpawnPtyInput } from "../host-types.js";
+import type { ResourceWriteRequest } from "../resource-write.js";
 
 export const provider: FacadeProvider = {
   providerID: "gpuz",
@@ -164,6 +165,7 @@ export class FakeFacade implements OpencodeFacade {
   restricted = new Set<string>();
   /** The fake resource FS's mtime/ctime (epoch ms) for metadata results. */
   resourceTime = 1_700_000_000_000;
+  resourceWriteCalls: { path: string; request: ResourceWriteRequest }[] = [];
   // ── client tools ──────────────────────────────────
   /** Every `syncClientTools` call (the cross-session union each time). */
   syncClientToolsCalls: FacadeClientTool[][] = [];
@@ -373,6 +375,19 @@ export class FakeFacade implements OpencodeFacade {
     return { path: s.path, type: s.type, size, mtime: this.resourceTime, ctime: this.resourceTime };
   }
 
+  async writeResource(
+    absPath: string,
+    request: ResourceWriteRequest,
+    authorizeCanonicalPath: (path: string) => Promise<boolean>,
+  ): Promise<void> {
+    this.resourceWriteCalls.push({ path: absPath, request });
+    const target = this.symlinks.get(absPath) ?? absPath;
+    if (!(await authorizeCanonicalPath(target))) throw this.errno("EACCES", target, "write");
+    if (this.restricted.has(target)) throw this.errno("EACCES", target, "write");
+    if (request.createOnly && this.disk.has(target)) throw this.errno("EEXIST", target, "write");
+    this.disk.set(target, request.data.toString("utf8"));
+  }
+
   async listDirectory(absPath: string): Promise<readonly FacadeDirectoryEntry[]> {
     const s = this.fsStat(absPath, true);
     if (s.type !== "directory") throw this.errno("ENOTDIR", absPath, "readdir");
@@ -515,6 +530,7 @@ export function makeHarness(opts?: {
   spawnPty?: SpawnPty | null;
   /** The directory allowlist; undefined omits the option (unrestricted). */
   pathPolicy?: PathPolicy;
+  writePathPolicy?: PathPolicy;
 }): Harness {
   const facade = new FakeFacade();
   const frames: Frame[] = [];
@@ -529,6 +545,7 @@ export function makeHarness(opts?: {
     changesets: opts?.changesets ?? true,
     terminals: opts?.terminals ?? true,
     ...(opts?.pathPolicy !== undefined ? { pathPolicy: opts.pathPolicy } : {}),
+    ...(opts?.writePathPolicy !== undefined ? { writePathPolicy: opts.writePathPolicy } : {}),
     ...(opts?.spawnPty === null
       ? {}
       : {

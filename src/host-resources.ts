@@ -6,11 +6,12 @@
  * NOT location-confined: by default a client may name any path (matching
  * the VS Code reference agent host, which exposes the whole host
  * filesystem). The optional `allowedWorkingDirectories` option scopes
- * them to an allowlist of path prefixes. `resourceWrite` also requires an
- * explicit write allowlist.
+ * them to an allowlist of path prefixes. `resourceWrite` and `resourceMove`
+ * also require an explicit write allowlist.
  */
 
 import { HostChangesets } from "./host-changesets.js";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { directoryUri, fileUri, type FacadeResourceInfo } from "./bridge.js";
 import { ERROR_INVALID_PARAMS } from "./handshake.js";
@@ -136,22 +137,51 @@ export class HostResources extends HostChangesets {
         return;
       }
     }
-    const { pathPolicy, writePathPolicy } = this.opts;
-    const writeAllowed = async (path: string) =>
-      writePathPolicy !== undefined &&
-      await writePathPolicy.allows(path, { failClosed: true }) &&
-      (pathPolicy === undefined || await pathPolicy.allows(path, { failClosed: true }));
-    if (!(await writeAllowed(absPath))) {
+    if (!(await this.writeAllowed(absPath))) {
       this.sendError(socketId, msg.id, ERROR_PERMISSION_DENIED, "path is not permitted for writing");
       return;
     }
     try {
-      await this.opts.facade.writeResource(absPath, { data: bytes, mode, position, createOnly, ifMatch }, writeAllowed);
+      await this.opts.facade.writeResource(
+        absPath, { data: bytes, mode, position, createOnly, ifMatch }, (path) => this.writeAllowed(path),
+      );
     } catch (err) {
       this.sendResourceError(socketId, msg.id, err);
       return;
     }
     this.sendFrame(socketId, { jsonrpc: "2.0", id: msg.id ?? null, result: {} });
+  }
+
+  protected async handleResourceMove(socketId: number, msg: RpcMessage): Promise<void> {
+    const params = isRecord(msg.params) ? msg.params : {};
+    const source = this.resourceUri(socketId, msg, params, "resourceMove", "source");
+    if (source === null) return;
+    const destination = this.resourceUri(socketId, msg, params, "resourceMove", "destination");
+    if (destination === null) return;
+    const { failIfExists = false } = params;
+    if (typeof failIfExists !== "boolean") {
+      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, "resourceMove failIfExists must be a boolean");
+      return;
+    }
+    const allowed = await Promise.all([this.writeAllowed(source), this.writeAllowed(destination)]);
+    if (!allowed.every(Boolean)) {
+      this.sendError(socketId, msg.id, ERROR_PERMISSION_DENIED, "path is not permitted for moving");
+      return;
+    }
+    try {
+      await this.opts.facade.moveResource(source, destination, failIfExists, (path) => this.writeAllowed(path));
+    } catch (err) {
+      this.sendResourceError(socketId, msg.id, err);
+      return;
+    }
+    this.sendFrame(socketId, { jsonrpc: "2.0", id: msg.id ?? null, result: {} });
+  }
+
+  private async writeAllowed(path: string): Promise<boolean> {
+    const { pathPolicy, writePathPolicy } = this.opts;
+    return writePathPolicy !== undefined &&
+      await writePathPolicy.allows(path, { failClosed: true }) &&
+      (pathPolicy === undefined || await pathPolicy.allows(path, { failClosed: true }));
   }
 
   /**
@@ -161,17 +191,18 @@ export class HostResources extends HostChangesets {
    * trailing slash (RFC 8089) — it is dropped so the facade sees a plain
    * absolute path (the resolve result re-adds it for directories).
    */
-  private resourceUri(socketId: number, msg: RpcMessage, params: Record<string, unknown>, method: string): string | null {
-    const uri = params["uri"];
+  private resourceUri(
+    socketId: number, msg: RpcMessage, params: Record<string, unknown>, method: string, field = "uri",
+  ): string | null {
+    const uri = params[field];
     if (typeof uri !== "string" || uri.length === 0) {
-      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, `${method} requires a uri`);
+      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, `${method} requires a ${field}`);
       return null;
     }
     try {
-      const path = fileURLToPath(uri);
-      return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+      return resolve(fileURLToPath(uri));
     } catch {
-      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, `${method} uri must be a file URI: ${uri}`);
+      this.sendError(socketId, msg.id, ERROR_INVALID_PARAMS, `${method} ${field} must be a file URI`);
       return null;
     }
   }
@@ -212,9 +243,12 @@ export class HostResources extends HostChangesets {
         this.sendError(socketId, id, ERROR_INVALID_PARAMS, `not a directory: ${errorMessage(err)}`);
         break;
       case "EEXIST":
+      case "ENOTEMPTY":
         this.sendError(socketId, id, ERROR_ALREADY_EXISTS, errorMessage(err));
         break;
       case "EINVAL":
+      case "EISDIR":
+      case "EXDEV":
         this.sendError(socketId, id, ERROR_INVALID_PARAMS, errorMessage(err));
         break;
       case "ECONFLICT":

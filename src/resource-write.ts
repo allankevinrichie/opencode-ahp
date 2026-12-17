@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { access, link, lstat, open, realpath, rename, stat, unlink } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { access, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export interface ResourceWriteRequest {
   data: Buffer;
@@ -44,14 +44,14 @@ function sameVersion(left: Stats | undefined, right: Stats | undefined): boolean
 
 function checkFilename(name: string): void {
   if (!name || name === "." || name === ".." || name.includes("\0")) {
-    throw fsError("EINVAL", "resourceWrite requires a file name");
+    throw fsError("EINVAL", "resource requires a file or directory name");
   }
   // A Win32 stream, device, or normalized alias is not an ordinary file entry.
   if (process.platform === "win32" && (
     /[:<>"|?*]/.test(name) || /[ .]$/.test(name) ||
     /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:[ .]|$)/i.test(name)
   )) {
-    throw fsError("EINVAL", "resourceWrite requires an ordinary Windows file name");
+    throw fsError("EINVAL", "resource requires an ordinary Windows path component");
   }
 }
 
@@ -84,33 +84,83 @@ export function spliceResourceBytes(existing: Buffer, request: Pick<ResourceWrit
     : Buffer.concat([prefix, request.data, existing.subarray(offset)]);
 }
 
-/** Stages complete contents beside the target before atomically replacing its directory entry. */
-export function createResourceWriter() {
-  const pending = new Map<string, Promise<void>>();
+interface ResourceTarget {
+  requestedParent: string;
+  parent: string;
+  parentState: Stats;
+  path: string;
+}
 
-  return async function writeResource(
-    absolutePath: string,
-    request: ResourceWriteRequest,
-    authorizeCanonicalPath: (path: string) => Promise<boolean>,
-  ): Promise<void> {
-    const name = basename(absolutePath);
-    checkFilename(name);
-    const requestedParent = dirname(absolutePath);
-    const parent = await realpath(requestedParent);
-    const target = join(parent, name);
-    if (!(await authorizeCanonicalPath(target))) throw fsError("EACCES", "path is not permitted by host policy");
+type AuthorizeCanonicalPath = (path: string) => Promise<boolean>;
 
-    const key = process.platform === "win32" ? target.toLowerCase() : target;
-    const previous = pending.get(key);
+async function resourceTarget(absolutePath: string, authorize: AuthorizeCanonicalPath): Promise<ResourceTarget> {
+  const name = basename(absolutePath);
+  checkFilename(name);
+  const requestedParent = dirname(absolutePath);
+  const parent = await realpath(requestedParent);
+  const path = join(parent, name);
+  if (!(await authorize(path))) throw fsError("EACCES", "path is not permitted by host policy");
+  const parentState = await stat(parent);
+  if (!parentState.isDirectory()) throw fsError("ENOTDIR", "target parent is not a directory");
+  return { requestedParent, parent, parentState, path };
+}
+
+async function checkParent({ requestedParent, parent, parentState }: ResourceTarget): Promise<void> {
+  if (await realpath(requestedParent) !== parent || !sameIdentity(parentState, await stat(parent))) {
+    throw fsError("ECONFLICT", "target parent changed");
+  }
+}
+
+async function reserveTarget(path: string, directory: boolean): Promise<Stats> {
+  if (directory) {
+    await mkdir(path, { mode: 0o700 });
+    return lstat(path);
+  }
+  const file = await open(path, "wx", 0o600);
+  try {
+    return await file.stat();
+  } finally {
+    await file.close();
+  }
+}
+
+async function releaseTarget(target: ResourceTarget, reservation: Stats): Promise<void> {
+  await checkParent(target);
+  const { path } = target;
+  if (!sameVersion(reservation, await targetStat(path))) return;
+  if (reservation.isDirectory()) await rmdir(path);
+  else await unlink(path);
+}
+
+function movableType(entry: Stats): boolean {
+  return entry.isFile() || entry.isDirectory();
+}
+
+/** Serializes mutations because a directory move can affect any pending file write below it. */
+export function createResourceMutations() {
+  let pending = Promise.resolve();
+
+  async function mutate(action: () => Promise<void>): Promise<void> {
+    const previous = pending;
     let release!: () => void;
-    const reservation = new Promise<void>((resolve) => { release = resolve; });
-    pending.set(key, reservation);
+    pending = new Promise<void>((resolve) => { release = resolve; });
     try {
       await previous;
-      const parentState = await stat(parent);
-      if (!parentState.isDirectory()) throw fsError("ENOTDIR", "target parent is not a directory");
-      if (await realpath(requestedParent) !== parent) throw fsError("ECONFLICT", "target parent changed");
+      await action();
+    } finally {
+      release();
+    }
+  }
 
+  function writeResource(
+    absolutePath: string,
+    request: ResourceWriteRequest,
+    authorizeCanonicalPath: AuthorizeCanonicalPath,
+  ): Promise<void> {
+    return mutate(async () => {
+      const resolved = await resourceTarget(absolutePath, authorizeCanonicalPath);
+      const { path: target, parent } = resolved;
+      await checkParent(resolved);
       const current = await targetStat(target);
       if (request.ifMatch !== undefined && (current === undefined || request.ifMatch !== resourceEtag(current.size, current.mtimeMs))) {
         throw fsError("ECONFLICT", "file version does not match ifMatch");
@@ -133,9 +183,7 @@ export function createResourceWriter() {
           await staged.close();
         }
 
-        if (await realpath(requestedParent) !== parent || !sameIdentity(parentState, await stat(parent))) {
-          throw fsError("ECONFLICT", "target parent changed");
-        }
+        await checkParent(resolved);
         // A hard link publishes a complete new file without replacing an entry that appeared concurrently.
         if (current === undefined) {
           await link(temporary, target);
@@ -146,9 +194,69 @@ export function createResourceWriter() {
       } finally {
         await unlink(temporary).catch(() => {});
       }
-    } finally {
-      release();
-      if (pending.get(key) === reservation) pending.delete(key);
-    }
-  };
+    });
+  }
+
+  function moveResource(
+    source: string,
+    destination: string,
+    failIfExists: boolean,
+    authorizeCanonicalPath: AuthorizeCanonicalPath,
+  ): Promise<void> {
+    return mutate(async () => {
+      const from = await resourceTarget(source, authorizeCanonicalPath);
+      const to = await resourceTarget(destination, authorizeCanonicalPath);
+      const sourceState = await lstat(from.path);
+      if (!movableType(sourceState)) throw fsError("EACCES", "only regular files and directories may be moved");
+
+      if (from.path === to.path) return;
+      const subpath = relative(from.path, to.path);
+      if (sourceState.isDirectory() && subpath && !isAbsolute(subpath) && subpath !== ".." && !subpath.startsWith(`..${sep}`)) {
+        throw fsError("EINVAL", "a directory cannot be moved inside itself");
+      }
+      if (sourceState.dev !== to.parentState.dev) throw fsError("EXDEV", "a move must stay on the same filesystem");
+
+      const destinationState = await targetStat(to.path);
+      const caseOnly = process.platform === "win32" && from.path.toLowerCase() === to.path.toLowerCase() &&
+        destinationState !== undefined && sameIdentity(sourceState, destinationState);
+      if (destinationState !== undefined && !caseOnly) {
+        if (failIfExists || sameIdentity(sourceState, destinationState)) throw fsError("EEXIST", "destination already exists");
+        if (!movableType(destinationState)) throw fsError("EACCES", "only regular files and directories may be replaced");
+        if (sourceState.isDirectory() !== destinationState.isDirectory() ||
+          (sourceState.isDirectory() && process.platform === "win32")) {
+          throw fsError("EEXIST", "destination already exists");
+        }
+      }
+      await checkParent(from);
+      await checkParent(to);
+
+      // Reserve a missing destination exclusively before rename. Windows
+      // can replace a file with a directory, but cannot replace a directory.
+      const reservation = destinationState === undefined
+        ? await reserveTarget(to.path, sourceState.isDirectory() && process.platform !== "win32")
+        : undefined;
+      let moved = false;
+      try {
+        await checkParent(from);
+        await checkParent(to);
+        if (!sameVersion(sourceState, await targetStat(from.path)) ||
+          !sameVersion(reservation ?? destinationState, await targetStat(to.path))) {
+          throw fsError("ECONFLICT", "source or destination changed");
+        }
+        try {
+          await rename(from.path, to.path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code === "ENOTEMPTY") {
+            throw fsError("EEXIST", "destination directory is not empty");
+          }
+          throw error;
+        }
+        moved = true;
+      } finally {
+        if (!moved && reservation !== undefined) await releaseTarget(to, reservation).catch(() => {});
+      }
+    });
+  }
+
+  return { writeResource, moveResource };
 }

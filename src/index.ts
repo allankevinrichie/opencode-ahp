@@ -61,7 +61,7 @@ type SessionInfo = Awaited<ReturnType<SessionDomain["get"]>>;
 type SessionCreateMetadata = NonNullable<Parameters<SessionDomain["create"]>[0]>["metadata"];
 import { isRecord, resolveOptions, type Options } from "./options.js";
 import { normalizeDirPrefix, PathPolicy } from "./path-policy.js";
-import { createResourceWriter } from "./resource-write.js";
+import { createResourceMutations } from "./resource-write.js";
 import { createListener, type Listener } from "./transport.js";
 import { Host } from "./host.js";
 import type { SpawnPty } from "./host-types.js";
@@ -546,7 +546,7 @@ function implementFacade(
   logEvent: ((line: string) => void) | null,
 ): OpencodeFacade {
   const locationDir = ctx.location.directory;
-  const writeResource = createResourceWriter();
+  const { writeResource, moveResource } = createResourceMutations();
 
   // The cross-session client-tool set (client-provided tools).
   // The single `ctx.tool.transform` registration is applied on every
@@ -904,6 +904,7 @@ function implementFacade(
       await mkdir(absPath, { recursive: true });
     },
     writeResource,
+    moveResource,
     // ── client-provided tools ───────
     async syncClientTools(tools: readonly FacadeClientTool[]) {
       clientTools = [...tools];

@@ -414,6 +414,13 @@ export interface OpencodeFacade {
     request: ResourceWriteRequest,
     authorizeCanonicalPath: (path: string) => Promise<boolean>,
   ): Promise<void>;
+  /** Rename a file or directory after verifying both canonical paths. */
+  moveResource(
+    source: string,
+    destination: string,
+    failIfExists: boolean,
+    authorizeCanonicalPath: (path: string) => Promise<boolean>,
+  ): Promise<void>;
   // ── client-provided tools ─────────────────────────
   /**
    * Replace the location's registered client tools with `tools` (the

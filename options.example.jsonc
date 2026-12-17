@@ -43,8 +43,8 @@
   // serving).
   // "allowedWorkingDirectories": ["/tmp", "/home"],
 
-  // Enable Agents Window file creation and saving under these absolute directories.
-  // Omit this option to keep file writes disabled.
+  // Enable file creation, saving, renaming, and moving under these absolute directories.
+  // A move requires both paths to be permitted.
   // "allowedWriteDirectories": ["/home/me/projects/my-project"],
 
   // Native TLS termination via Bun.serve → wss:// (off-LAN transports,

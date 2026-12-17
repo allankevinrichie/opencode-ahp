@@ -166,6 +166,7 @@ export class FakeFacade implements OpencodeFacade {
   /** The fake resource FS's mtime/ctime (epoch ms) for metadata results. */
   resourceTime = 1_700_000_000_000;
   resourceWriteCalls: { path: string; request: ResourceWriteRequest }[] = [];
+  resourceMoveCalls: { source: string; destination: string; failIfExists: boolean }[] = [];
   // ── client tools ──────────────────────────────────
   /** Every `syncClientTools` call (the cross-session union each time). */
   syncClientToolsCalls: FacadeClientTool[][] = [];
@@ -386,6 +387,28 @@ export class FakeFacade implements OpencodeFacade {
     if (this.restricted.has(target)) throw this.errno("EACCES", target, "write");
     if (request.createOnly && this.disk.has(target)) throw this.errno("EEXIST", target, "write");
     this.disk.set(target, request.data.toString("utf8"));
+  }
+
+  async moveResource(
+    source: string,
+    destination: string,
+    failIfExists: boolean,
+    authorizeCanonicalPath: (path: string) => Promise<boolean>,
+  ): Promise<void> {
+    this.resourceMoveCalls.push({ source, destination, failIfExists });
+    const from = this.symlinks.get(source) ?? source;
+    const to = this.symlinks.get(destination) ?? destination;
+    for (const path of [from, to]) {
+      if (!(await authorizeCanonicalPath(path)) || this.restricted.has(path)) {
+        throw this.errno("EACCES", path, "rename");
+      }
+    }
+    const content = this.disk.get(from);
+    if (content === undefined) throw this.errno("ENOENT", from, "rename");
+    if (from === to) return;
+    if (failIfExists && this.disk.has(to)) throw this.errno("EEXIST", to, "rename");
+    this.disk.set(to, content);
+    this.disk.delete(from);
   }
 
   async listDirectory(absPath: string): Promise<readonly FacadeDirectoryEntry[]> {

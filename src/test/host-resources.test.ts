@@ -1,6 +1,6 @@
 /**
  * Host tests — the `resource*` family: `resourceRead` (location- or
- * session-dir confined), `resourceResolve`/`resourceList`/`resourceMkdir`/`resourceWrite`
+ * session-dir confined), `resourceResolve`/`resourceList`/`resourceMkdir`/`resourceWrite`/`resourceMove`
  * (the errno → AHP-code mapping, symlink follow semantics, the not-a-file-URI
  * rejection), and the directory allowlist gating the unconfined commands.
  */
@@ -11,7 +11,7 @@ import { directoryUri, fileUri, headContentRef } from "../bridge.js";
 import { ROOT_CHANNEL, sessionChannelURI } from "../channels.js";
 import { ERROR_INVALID_PARAMS } from "../handshake.js";
 import { ERROR_PERMISSION_DENIED } from "../host.js";
-import { ERROR_ALREADY_EXISTS, ERROR_CONFLICT } from "../host-errors.js";
+import { ERROR_ALREADY_EXISTS, ERROR_CONFLICT, ERROR_NOT_FOUND } from "../host-errors.js";
 import { PathPolicy, type PathPolicyEnv } from "../path-policy.js";
 import {
   Harness,
@@ -245,6 +245,124 @@ describe("resourceWrite", () => {
     vi.spyOn(h.facade, "writeResource").mockRejectedValue(Object.assign(new Error("file version mismatch"), { code: "ECONFLICT" }));
     const res = await rpc(h, "resourceWrite", { ...vscodeRequest, ifMatch: 'W/"3-10"' }, 425);
     expect(res.error?.code).toBe(ERROR_CONFLICT);
+    h.stop();
+  });
+});
+
+describe("resourceMove", () => {
+  const writeRoot = fileURLToPath(fileUri(DIR));
+  const otherRoot = fileURLToPath(fileUri(OTHER));
+  const source = fileURLToPath(fileUri(`${DIR}/before.txt`));
+  const destination = fileURLToPath(fileUri(`${DIR}/after.txt`));
+  const outside = fileURLToPath(fileUri(`${OTHER}/protected.txt`));
+  const identityEnv: PathPolicyEnv = { resolveExisting: async (absolutePath) => absolutePath };
+  const writePathPolicy = PathPolicy.restricted([writeRoot], identityEnv);
+  const vscodeRequest = { channel: ROOT_CHANNEL, source: fileUri(source), destination: fileUri(destination), failIfExists: true };
+
+  async function ready(h: Harness): Promise<void> {
+    h.init(1, "c1");
+    await waitInit(h, 1);
+  }
+
+  it("renames a file using the VS Code request shape and returns an empty object", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.disk.set(source, "content to move");
+
+    const result = await rpc(h, "resourceMove", vscodeRequest, 430);
+
+    expect(result.error).toBeUndefined();
+    expect(result.result).toEqual({});
+    expect(h.facade.resourceMoveCalls).toEqual([{ source, destination, failIfExists: true }]);
+    expect(h.facade.disk.has(source)).toBe(false);
+    expect(h.facade.disk.get(destination)).toBe("content to move");
+    h.stop();
+  });
+
+  it("protects existing files when requested and permits overwrite when the flag is omitted", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.disk.set(source, "incoming");
+    h.facade.disk.set(destination, "existing");
+
+    const exclusive = await rpc(h, "resourceMove", vscodeRequest, 431);
+    expect(exclusive.error?.code).toBe(ERROR_ALREADY_EXISTS);
+    expect(h.facade.disk.get(source)).toBe("incoming");
+    expect(h.facade.disk.get(destination)).toBe("existing");
+
+    const { channel, source: sourceUri, destination: destinationUri } = vscodeRequest;
+    const overwrite = await rpc(h, "resourceMove", { channel, source: sourceUri, destination: destinationUri }, 432);
+    expect(overwrite.error).toBeUndefined();
+    expect(overwrite.result).toEqual({});
+    expect(h.facade.resourceMoveCalls.at(-1)?.failIfExists).toBe(false);
+    expect(h.facade.disk.has(source)).toBe(false);
+    expect(h.facade.disk.get(destination)).toBe("incoming");
+    h.stop();
+  });
+
+  it("maps a missing source to NotFound without changing the destination", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.disk.set(destination, "keep");
+    const result = await rpc(h, "resourceMove", { ...vscodeRequest, failIfExists: false }, 433);
+    expect(result.error?.code).toBe(ERROR_NOT_FOUND);
+    expect(h.facade.disk.get(destination)).toBe("keep");
+    h.stop();
+  });
+
+  it("rejects invalid move arguments before delegating", async () => {
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    for (const [index, invalid] of [
+      { source: undefined },
+      { destination: undefined },
+      { source: "https://example.com/before.txt" },
+      { destination: "file:///bad%ZZ" },
+      { failIfExists: "true" },
+    ].entries()) {
+      const result = await rpc(h, "resourceMove", { ...vscodeRequest, ...invalid }, 434 + index);
+      expect(result.error?.code).toBe(ERROR_INVALID_PARAMS);
+    }
+    expect(h.facade.resourceMoveCalls).toHaveLength(0);
+    h.stop();
+  });
+
+  it("requires both source and destination to be within the explicit write allowlist", async () => {
+    const disabled = makeHarness();
+    await ready(disabled);
+    const omitted = await rpc(disabled, "resourceMove", vscodeRequest, 439);
+    expect(omitted.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(disabled.facade.resourceMoveCalls).toHaveLength(0);
+    disabled.stop();
+
+    const h = makeHarness({ writePathPolicy });
+    await ready(h);
+    h.facade.disk.set(source, "incoming");
+    h.facade.disk.set(outside, "protect");
+    const fromOutside = await rpc(h, "resourceMove", { ...vscodeRequest, source: fileUri(outside) }, 440);
+    const toOutside = await rpc(h, "resourceMove", { ...vscodeRequest, destination: fileUri(outside) }, 441);
+    expect(fromOutside.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(toOutside.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(h.facade.resourceMoveCalls).toHaveLength(0);
+    expect(h.facade.disk.get(source)).toBe("incoming");
+    expect(h.facade.disk.get(outside)).toBe("protect");
+    h.stop();
+  });
+
+  it("authorizes canonical paths and preserves the source when canonical destination is denied", async () => {
+    const h = makeHarness({ writePathPolicy: PathPolicy.restricted([writeRoot, otherRoot], identityEnv),
+      pathPolicy: PathPolicy.restricted([writeRoot], identityEnv) });
+    await ready(h);
+    h.facade.disk.set(source, "incoming");
+    h.facade.disk.set(outside, "protect");
+    h.facade.symlinks.set(destination, outside);
+
+    const result = await rpc(h, "resourceMove", { ...vscodeRequest, failIfExists: false }, 442);
+
+    expect(result.error?.code).toBe(ERROR_PERMISSION_DENIED);
+    expect(h.facade.resourceMoveCalls).toHaveLength(1);
+    expect(h.facade.disk.get(source)).toBe("incoming");
+    expect(h.facade.disk.get(outside)).toBe("protect");
     h.stop();
   });
 });

@@ -44,7 +44,7 @@ export interface Options {
    * the host fails closed (AHP off).
    */
   allowedWorkingDirectories: string[];
-  /** Absolute directory prefixes permitted for resourceWrite. Empty disables file writes. */
+  /** Absolute directory prefixes permitted for resourceWrite and resourceMove. Empty disables both. */
   allowedWriteDirectories: string[];
   /** Native TLS via Bun.serve on the same listener (off-LAN). */
   tls: TlsOptions | null;
